@@ -61,6 +61,25 @@ pub fn build(b: *std.Build) !void {
         std.debug.print("-Dtest-shards must be at least 1\n", .{});
         std.process.exit(1);
     }
+
+    // Which piece of the tests this build runs, K/M (K counting from 1),
+    // for running them on M machines at once: the tests are cut into M
+    // times test-shards shards, and this build runs the K-th block of
+    // test-shards of them, each a process as above. The M builds of
+    // pieces 1/M to M/M run every test once between them. The default,
+    // 1/1, runs them all:
+    //
+    //     zig build test -Dtest-shards=4 -Dtest-piece=2/3
+    //
+    // runs shards 4/12 to 7/12.
+    const test_piece = TestPiece.parse(b.option(
+        []const u8,
+        "test-piece",
+        "Piece K of M of the tests to run, as K/M (default 1/1: all of them)",
+    ) orelse "1/1") orelse {
+        std.debug.print("-Dtest-piece must be K/M, with 1 <= K <= M\n", .{});
+        std.process.exit(1);
+    };
     const test_runner: std.Build.Step.Compile.TestRunner = .{
         .path = b.path("src/build/test_runner.zig"),
         .mode = .server,
@@ -433,7 +452,7 @@ pub fn build(b: *std.Build) !void {
             .test_runner = test_runner,
         });
         try c_deps.add(b, .@"ghostty-vt-h", mod_vt_test.root_module, &config, .{});
-        addShardedTestRuns(b, &config, mod_vt_test, test_lib_vt_step, test_shards);
+        addShardedTestRuns(b, &config, mod_vt_test, test_lib_vt_step, test_shards, test_piece);
 
         const mod_vt_c_test = b.addTest(.{
             .name = "ghostty-vt-c-test",
@@ -441,7 +460,7 @@ pub fn build(b: *std.Build) !void {
             .filters = test_filters,
             .test_runner = test_runner,
         });
-        addShardedTestRuns(b, &config, mod_vt_c_test, test_lib_vt_step, test_shards);
+        addShardedTestRuns(b, &config, mod_vt_c_test, test_lib_vt_step, test_shards, test_piece);
 
         // The committed version.h, the symbol version nodes in
         // ghostty-vt.map and the version in the nix package must all match
@@ -588,7 +607,7 @@ pub fn build(b: *std.Build) !void {
         }
 
         // Normal test running
-        addShardedTestRuns(b, &config, test_exe, test_step, test_shards);
+        addShardedTestRuns(b, &config, test_exe, test_step, test_shards, test_piece);
 
         // Normal tests always test our libghostty modules
         //test_step.dependOn(test_lib_vt_step);
@@ -656,13 +675,22 @@ pub fn build(b: *std.Build) !void {
 /// process behaves exactly like Zig's default test runner. In the Nix dev
 /// shell each command starts with the shell's dynamic linker (see
 /// Config.addLoaderArgs).
+///
+/// With `piece` K/M, the shards are this piece's block of M times
+/// `shards`: with `shards` 4 and `piece` 2/3, the build runs
+///
+///     ghostty-test --shard=4/12
+///     ...
+///     ghostty-test --shard=7/12
 fn addShardedTestRuns(
     b: *std.Build,
     config: *const buildpkg.Config,
     test_exe: *std.Build.Step.Compile,
     step: *std.Build.Step,
     shards: u32,
+    piece: TestPiece,
 ) void {
+    const total = shards * piece.count;
     for (0..shards) |shard| {
         // Like b.addRunArtifact, with the loader in front of the binary.
         const run = std.Build.Step.Run.create(b, b.fmt("run test {s}", .{test_exe.name}));
@@ -670,12 +698,28 @@ fn addShardedTestRuns(
         config.addLoaderArgs(run);
         run.addArtifactArg(test_exe);
         run.enableTestRunnerMode();
-        if (shards > 1) {
-            run.addArg(b.fmt("--shard={d}/{d}", .{ shard, shards }));
+        if (total > 1) {
+            run.addArg(b.fmt("--shard={d}/{d}", .{ piece.index * shards + shard, total }));
         }
         step.dependOn(&run.step);
     }
 }
+
+/// A piece of the tests, from -Dtest-piece's K/M: `index` is K - 1,
+/// `count` is M.
+const TestPiece = struct {
+    index: u32,
+    count: u32,
+
+    /// K/M with 1 <= K <= M, or null.
+    fn parse(s: []const u8) ?TestPiece {
+        const slash = std.mem.indexOfScalar(u8, s, '/') orelse return null;
+        const k = std.fmt.parseInt(u32, s[0..slash], 10) catch return null;
+        const m = std.fmt.parseInt(u32, s[slash + 1 ..], 10) catch return null;
+        if (k < 1 or k > m) return null;
+        return .{ .index = k - 1, .count = m };
+    }
+};
 
 /// Returns the trimmed contents of `name` in the build root, or null if
 /// it doesn't exist.
